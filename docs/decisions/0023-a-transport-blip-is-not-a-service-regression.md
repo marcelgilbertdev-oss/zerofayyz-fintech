@@ -135,3 +135,28 @@ both thresholds at once and so cannot show that the ceiling discriminates.
 
 Consequence: one blip still cannot fail a run, and a path that needs a retry on
 more than one request in twenty now fails one — loudly, and in the right words.
+
+### What the next failure could not say (2026-12-22)
+
+The gate fired again on 22 December, and this time one retry was not enough:
+
+```
+endpoint       reqs  errors retries    p50    p95    p99    max
+health         120       1       1    240    945   7329   7915
+metrics        120       0       0    240    399   6003   6604
+transactions   120       1       1    242    981   5741   6409
+```
+
+Two requests in 360 failed twice, 250ms apart, during a run in which the slowest
+requests on all three endpoints took 6 to 8 seconds against a usual one. The
+smoke suite passed 30/30 about 80 minutes later, and the next two daily runs
+were clean. That is a short disturbance, not a regression.
+
+**What it was cannot be recovered.** The script counted a failure and threw away
+the reason, so a 502 from the host, a 500 from the app and a dropped connection
+all read as `errors 1`.
+
+**Decision:** every failed attempt is now printed with its time, endpoint,
+attempt number, reason (HTTP status or network error code) and duration. No
+threshold, retry or exit code changes: the gate was right to fire. It just could
+not say at what.

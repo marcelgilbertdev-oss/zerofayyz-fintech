@@ -22,6 +22,11 @@
  * so a rising retry count stays visible instead of being smoothed away — and a
  * retry RATE above MAX_RETRY_RATE fails the run on its own, because a number in
  * a passing job's log is a number nobody reads.
+ *
+ * Every failed attempt is printed with WHY it failed — the HTTP status, or the
+ * network error code — and how long it took. On 2026-12-22 two requests failed
+ * both attempts and the log could only say "errors 1", so a 502 from the host, a
+ * 500 from the app and a dropped connection were indistinguishable afterwards.
  */
 
 const TARGET = process.env.TARGET ?? "https://zerofayyz-fintech-api.onrender.com";
@@ -77,35 +82,48 @@ async function warmUp() {
   return false;
 }
 
+/** The most specific name available for a thrown fetch: undici nests the socket code. */
+function reasonFor(error) {
+  if (error?.name === "TimeoutError") return "timeout after 30s";
+  return error?.cause?.code ?? error?.code ?? error?.cause?.message ?? error?.message ?? String(error);
+}
+
 /**
- * One request, retried once on failure. Returns whether it ultimately succeeded
- * and whether a retry was needed. The retry is safe because every scenario here
- * is a GET: re-issuing one cannot change server state.
+ * One request, retried once on failure. Returns whether it ultimately succeeded,
+ * whether a retry was needed, and a record of each attempt that failed. The retry
+ * is safe because every scenario here is a GET: re-issuing one cannot change
+ * server state.
  */
 async function attempt(path) {
-  const once = async () => {
-    const response = await fetch(`${TARGET}${path}`, { signal: AbortSignal.timeout(30_000) });
-    await response.arrayBuffer();
-    return response.ok;
+  const failed = [];
+
+  const once = async (number) => {
+    const at = new Date().toISOString();
+    const startedAt = performance.now();
+    const fail = (reason) => {
+      failed.push({ at, number, reason, ms: Math.round(performance.now() - startedAt) });
+      return false;
+    };
+
+    try {
+      const response = await fetch(`${TARGET}${path}`, { signal: AbortSignal.timeout(30_000) });
+      await response.arrayBuffer();
+      return response.ok || fail(`HTTP ${response.status}`);
+    } catch (error) {
+      return fail(reasonFor(error));
+    }
   };
 
-  try {
-    if (await once()) return { ok: true, retried: false };
-  } catch {
-    // fall through to the retry
-  }
+  if (await once(1)) return { ok: true, retried: false, failed };
 
   await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
 
-  try {
-    return { ok: await once(), retried: true };
-  } catch {
-    return { ok: false, retried: true };
-  }
+  return { ok: await once(2), retried: true, failed };
 }
 
 async function runScenario(scenario) {
   const latencies = [];
+  const failedAttempts = [];
   let errors = 0;
   let retries = 0;
   let inFlight = 0;
@@ -125,6 +143,7 @@ async function runScenario(scenario) {
           .then((outcome) => {
             if (outcome.retried) retries += 1;
             if (!outcome.ok) errors += 1;
+            failedAttempts.push(...outcome.failed);
           })
           .finally(() => {
             latencies.push(performance.now() - requestStart);
@@ -146,6 +165,7 @@ async function runScenario(scenario) {
     requests: latencies.length,
     errors,
     retries,
+    failedAttempts,
     errorRate: errors / Math.max(1, latencies.length),
     p50: Math.round(percentile(sorted, 50)),
     p95: Math.round(percentile(sorted, 95)),
@@ -209,6 +229,21 @@ for (const result of results) {
 }
 
 console.log();
+
+/** Capped so a full outage prints a sample and a count, not 720 lines. */
+const MAX_FAILED_LINES = 20;
+const failedAttempts = results.flatMap((r) => r.failedAttempts.map((f) => ({ name: r.name, ...f })));
+
+if (failedAttempts.length > 0) {
+  console.log("FAILED ATTEMPTS (attempt 2 is the retry):");
+  for (const f of failedAttempts.slice(0, MAX_FAILED_LINES)) {
+    console.log(`  - ${f.at} ${f.name} attempt ${f.number}: ${f.reason} (${f.ms}ms)`);
+  }
+  if (failedAttempts.length > MAX_FAILED_LINES) {
+    console.log(`  … and ${failedAttempts.length - MAX_FAILED_LINES} more`);
+  }
+  console.log();
+}
 
 if (failures.length > 0) {
   console.log("THRESHOLD BREACHES:");
